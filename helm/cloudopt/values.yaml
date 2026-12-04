@@ -1,8 +1,8 @@
 namespace: cloudopt
 
 image:
-  registry: ghcr.io/YOUR_GH_USERNAME
-  tag: latest
+  registry: cloudopt
+  tag: local
   pullPolicy: IfNotPresent
 
 backend:
@@ -25,7 +25,8 @@ mlService:
 
 ingress:
   enabled: true
-  host: cloudopt.YOUR_DOMAIN_OR_NIP_IO
+  host: cloudopt.localtest.me
+  tlsEnabled: false
   tlsSecretName: cloudopt-tls
   clusterIssuer: letsencrypt-prod
 
@@ -37,7 +38,5 @@ autoscaling:
     targetCPUUtilization: 70
 
 secrets:
-  # DO NOT put real values here in git; override with --set or a separate
-  # untracked values-prod.yaml, or better, use Sealed Secrets / ESO instead.
-  mongoUri: "CHANGE_ME"
+  mongoUri: "mongodb://cloudopt-mongo:27017/cloudopt"
   jwtSecret: "CHANGE_ME"
