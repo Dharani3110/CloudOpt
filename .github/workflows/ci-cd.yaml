@@ -1,14 +1,18 @@
-name: CloudOpt CI/CD
+name: CloudOpt CI
+
+# Push / PR -> lint + test + build everything, then install the Helm chart into a
+# throwaway kind cluster and smoke-test it. No self-hosted runner, no cluster access
+# from GitHub. Deployment to EC2 is a manual `helm upgrade` (see docs).
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
-  workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
+  IMAGE_PREFIX: ${{ github.repository_owner }}
 
 jobs:
   test-backend:
@@ -40,10 +44,72 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: azure/setup-helm@v4
-      - run: helm lint ./helm/cloudopt --set secrets.jwtSecret=ci-lint
+      - name: helm lint
+        run: helm lint ./helm/cloudopt
+      - name: helm template (render check)
+        run: |
+          helm template cloudopt ./helm/cloudopt -n cloudopt \
+            --set secrets.mongoUri=x --set secrets.jwtSecret=x > /tmp/rendered.yaml
+          wc -l /tmp/rendered.yaml
+      - name: kubeconform (schema validation)
+        run: |
+          curl -sL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz | tar xz
+          ./kubeconform -strict -summary -ignore-missing-schemas /tmp/rendered.yaml
 
-  build-and-push:
+  helm-install-test:
     needs: [test-backend, test-ml-service, build-frontend, helm-lint]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: cloudopt-ci
+
+      - name: Build images locally
+        run: |
+          for svc in backend frontend ml-service; do
+            docker build -t local/cloudopt-$svc:ci ./$svc
+          done
+
+      - name: Load images into kind
+        run: |
+          for svc in backend frontend ml-service; do
+            kind load docker-image local/cloudopt-$svc:ci --name cloudopt-ci
+          done
+
+      - name: helm install (ingress off, local images)
+        run: |
+          helm install cloudopt ./helm/cloudopt -n cloudopt --create-namespace \
+            --set image.registry=local \
+            --set image.tag=ci \
+            --set image.pullPolicy=Never \
+            --set ingress.enabled=false \
+            --set backend.replicaCount=1 \
+            --set frontend.replicaCount=1 \
+            --set secrets.mongoUri=mongodb://localhost:27017/cloudopt \
+            --set secrets.jwtSecret=ci-secret \
+            --wait --timeout 5m
+
+      - name: Smoke test
+        run: |
+          kubectl -n cloudopt get pods
+          kubectl -n cloudopt port-forward svc/cloudopt-backend 5000:5000 &
+          kubectl -n cloudopt port-forward svc/cloudopt-ml-service 8000:8000 &
+          sleep 5
+          curl -fsS http://localhost:5000/health
+          curl -fsS http://localhost:8000/health
+
+      - name: Debug on failure
+        if: failure()
+        run: |
+          kubectl -n cloudopt get all
+          kubectl -n cloudopt describe pods
+          kubectl -n cloudopt logs --all-containers --tail=100 -l 'app in (cloudopt-backend,cloudopt-frontend,cloudopt-ml-service)'
+
+  # Publish images only after everything above passed, and only from main.
+  push-images:
+    needs: [helm-install-test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -54,8 +120,6 @@ jobs:
         service: [backend, frontend, ml-service]
     steps:
       - uses: actions/checkout@v4
-      - name: Lowercase owner (GHCR requires lowercase)
-        run: echo "OWNER=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
       - uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -66,44 +130,5 @@ jobs:
           context: ./${{ matrix.service }}
           push: true
           tags: |
-            ${{ env.REGISTRY }}/${{ env.OWNER }}/cloudopt-${{ matrix.service }}:${{ github.sha }}
-            ${{ env.REGISTRY }}/${{ env.OWNER }}/cloudopt-${{ matrix.service }}:latest
-
-  # Runs on the self-hosted runner on your laptop (needs docker, kind, kubectl, helm)
-  deploy:
-    needs: build-and-push
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: self-hosted
-    permissions:
-      contents: read
-      packages: read
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Pull images and load into kind
-        run: |
-          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          IMAGES=""
-          for s in backend frontend ml-service; do
-            docker pull ghcr.io/$OWNER/cloudopt-$s:${{ github.sha }}
-            IMAGES="$IMAGES ghcr.io/$OWNER/cloudopt-$s:${{ github.sha }}"
-          done
-          docker pull mongo:7
-          kind load docker-image $IMAGES mongo:7 --name cloudopt
-
-      - name: Helm upgrade
-        run: |
-          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
-          helm upgrade --install cloudopt ./helm/cloudopt \
-            -n cloudopt --create-namespace \
-            --set image.registry=ghcr.io/$OWNER \
-            --set image.tag=${{ github.sha }} \
-            --set ingress.host=cloudopt.localtest.me \
-            --set secrets.jwtSecret='${{ secrets.JWT_SECRET }}' \
-            --wait --timeout 5m
-
-      - name: Verify
-        run: |
-          kubectl -n cloudopt get pods
-          curl -s -o /dev/null -w "frontend: %{http_code}\n" http://cloudopt.localtest.me/
+            ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/cloudopt-${{ matrix.service }}:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/cloudopt-${{ matrix.service }}:${{ github.sha }}
