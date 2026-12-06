@@ -12,7 +12,7 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_PREFIX: ${{ github.repository_owner }}
+  IMAGE_PREFIX: dharani3110
 
 jobs:
   test-backend:
@@ -87,7 +87,6 @@ jobs:
             --set ingress.enabled=false \
             --set backend.replicaCount=1 \
             --set frontend.replicaCount=1 \
-            --set secrets.mongoUri=mongodb://localhost:27017/cloudopt \
             --set secrets.jwtSecret=ci-secret \
             --wait --timeout 5m
 
@@ -99,6 +98,9 @@ jobs:
           sleep 5
           curl -fsS http://localhost:5000/health
           curl -fsS http://localhost:8000/health
+          kubectl -n cloudopt rollout restart deploy/cloudopt-backend
+          kubectl -n cloudopt rollout status deploy/cloudopt-backend --timeout=120s
+          kubectl -n cloudopt logs deploy/cloudopt-backend | grep "connected to MongoDB"
 
       - name: Debug on failure
         if: failure()
